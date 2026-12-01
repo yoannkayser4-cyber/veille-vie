@@ -74,13 +74,19 @@ MAX_OFFRES_PAR_MAIL = 60
 # PARAMETRES TECHNIQUES
 # ---------------------------------------------------------------------------
 
-API_URL = os.environ.get(
-    "VIE_API_URL", "https://civiweb-api-prd.azurewebsites.net/api/Offers/search"
-)
+# Adresses de l'API du site, essayees dans l'ordre. Business France a change
+# d'adresse fin 2026 : l'ancienne (azurewebsites) repond desormais 403. On
+# garde les deux, le script retient automatiquement celle qui repond.
+API_URLS = [u for u in (
+    os.environ.get("VIE_API_URL"),
+    "https://api-mon-vie-via.businessfrance.fr/api/Offers/search",
+    "https://civiweb-api-prd.azurewebsites.net/api/Offers/search",
+) if u]
+
 # Cle publique du site (identique pour tous les visiteurs, visible via F12).
-# Si l'API repond 401 un jour, la relever a nouveau sur le site
-# (F12 > Reseau > requete "search" > en-tete X-API-KEY) et la mettre dans
-# le secret GitHub VIE_API_KEY.
+# Si l'API repond 401 ou 403, le script reessaie automatiquement sans cle.
+# Pour fournir une nouvelle cle : F12 > Reseau > requete "search" > en-tete
+# X-API-KEY, puis secret GitHub VIE_API_KEY.
 API_KEY = os.environ.get("VIE_API_KEY") or "l+KwpoLPiXlsjxNT/NQ2iOFz8+iuygxAODs9FeAEWYM="
 SITE = "https://mon-vie-via.businessfrance.fr"
 TAILLE_PAGE = 100       # l'API refuse au-dela d'environ 100
@@ -127,11 +133,13 @@ HEADERS = {
 # API
 # ---------------------------------------------------------------------------
 
-def appel_api(skip):
-    corps = json.dumps(dict(PAYLOAD, skip=skip)).encode("utf-8")
-    req = urllib.request.Request(API_URL, data=corps, headers=HEADERS, method="POST")
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as rep:
-        data = json.loads(rep.read().decode("utf-8"))
+# Combinaison (adresse, avec ou sans cle) qui a fonctionne, pour ne pas
+# re-tester a chaque page.
+_ACCES = None
+
+
+def _extraire(data):
+    """La reponse peut etre une liste, ou un objet contenant la liste."""
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
@@ -139,6 +147,48 @@ def appel_api(skip):
             if isinstance(data.get(cle), list):
                 return data[cle]
     return []
+
+
+def _requete(url, avec_cle, skip):
+    """Un appel a une adresse donnee. Leve une exception en cas d'echec."""
+    entetes = dict(HEADERS)
+    if not avec_cle:
+        entetes.pop("X-API-KEY", None)
+    corps = json.dumps(dict(PAYLOAD, skip=skip)).encode("utf-8")
+    req = urllib.request.Request(url, data=corps, headers=entetes, method="POST")
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as rep:
+        return _extraire(json.loads(rep.read().decode("utf-8")))
+
+
+def appel_api(skip):
+    """Interroge l'API, en cherchant au besoin l'adresse qui repond.
+
+    On essaie chaque adresse avec la cle, puis sans la cle. La premiere
+    combinaison qui repond est memorisee pour les pages suivantes.
+    """
+    global _ACCES
+    if _ACCES is not None:
+        return _requete(_ACCES[0], _ACCES[1], skip)
+
+    derniere = None
+    for url in API_URLS:
+        for avec_cle in (True, False):
+            try:
+                lot = _requete(url, avec_cle, skip)
+            except urllib.error.HTTPError as err:
+                derniere = err
+                print(f"  {url} ({'avec' if avec_cle else 'sans'} cle) : "
+                      f"HTTP {err.code}")
+                continue
+            except (urllib.error.URLError, TimeoutError, ValueError) as err:
+                derniere = err
+                print(f"  {url} ({'avec' if avec_cle else 'sans'} cle) : {err}")
+                continue
+            _ACCES = (url, avec_cle)
+            print(f"API utilisee : {url} "
+                  f"({'avec' if avec_cle else 'sans'} cle X-API-KEY)")
+            return lot
+    raise derniere if derniere else RuntimeError("aucune adresse d'API joignable")
 
 
 def toutes_les_offres():
@@ -349,10 +399,9 @@ def main(args):
     try:
         offres = toutes_les_offres()
     except urllib.error.HTTPError as err:
-        if err.code == 401:
-            print("ERREUR 401 : la cle X-API-KEY a change (voir commentaire API_KEY).")
-        else:
-            print(f"ERREUR API : HTTP {err.code}")
+        print(f"ERREUR API : HTTP {err.code} sur toutes les adresses essayees.")
+        print("L'API du site a probablement change d'adresse ou de cle. "
+              "Relever la requete 'search' sur le site (F12 > Reseau).")
         return 1
     except (urllib.error.URLError, TimeoutError, ValueError) as err:
         print(f"ERREUR reseau/API : {err}")
